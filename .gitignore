@@ -2,11 +2,14 @@
 *.env
 __pycache__/
 runs*/
+data/
 tmp/
 *.log
 results.json
 results.md
 *.png
+!results/*.png
 *.mp4
 writeup/
 video/
+_stale/
