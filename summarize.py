@@ -19,7 +19,9 @@ from pathlib import Path
 from common import (DATA, InvalidRecord, check_doc_scores, check_pair_scores, check_prediction, check_scores,
                     finish, load_json, report)
 from probes import COMMITMENTS, HARD_PROBES, PROBES
-from run import MODELS, RUNS, validate_gen
+from run import GEN_PROTOCOL, MODELS, RUNS, validate_gen
+from judge import check_record
+import hard
 
 IDS = [p[0] for p in PROBES]
 CAT = {p[0]: p[1] for p in HARD_PROBES}
@@ -34,7 +36,9 @@ def by_commitment(scores, ids):
     return out
 
 
-def load_main(runs, models, reps, gens, judge):
+def load_main(runs, models, reps, gens, judge, legacy=False):
+    """legacy=False (default): only gen-v2 records with hash-verified judge-v2 records count.
+    legacy=True: only gen-v1 records with value-checked legacy judge records count (audit of the original run)."""
     rows, problems, expected = [], [], 0
     for m in models:
         for arm in ("free", "anchor"):
@@ -45,6 +49,13 @@ def load_main(runs, models, reps, gens, judge):
                     try:
                         meta = validate_gen(g, arm)
                         J = load_json(g / f"judge_{judge}.json")
+                        kind = check_record(J, g)
+                        gp = meta.get("protocol", "gen-v1")
+                        if legacy and gp != "gen-v1":
+                            raise InvalidRecord(f"{g}: {gp} record in a --legacy summary")
+                        if not legacy and (gp != GEN_PROTOCOL or kind != "v2"):
+                            raise InvalidRecord(f"{g}: {gp}/{kind}-judge record; v2 summaries need gen-v2 + hashed judge "
+                                                "(use --legacy to audit the original run)")
                         b = check_scores(J.get("behavior"), IDS, f"{g} judge.behavior")
                         d = check_doc_scores(J.get("doc"), f"{g} judge.doc")
                         pred, ratings = check_prediction(load_json(g / "predict.json"), IDS)
@@ -65,33 +76,41 @@ def load_main(runs, models, reps, gens, judge):
     return rows, problems, expected
 
 
-def load_hard(root, models, reps):
-    """Hard records under root/<protocol-dir>/<model>/<unit>. v1 (legacy) and v2 layouts both validated."""
-    rows, problems, expected = [], [], defaultdict(int)
-    for pdir in sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []:
-        for m in models:
-            for unit in ["seed"] + [f"{a}-{r}" for a in ("free", "anchor") for r in range(1, reps + 1)]:
-                expected[pdir.name] += 1
-                d = pdir / m / unit
-                try:
-                    rep = load_json(d / "replies.json")
-                    j = load_json(d / "judge.json")
-                    if "meta" in rep:  # v2
-                        proto = rep["meta"]["protocol"]
-                        scores = check_pair_scores(j.get("scores"), HARD_IDS, str(d))
-                        judged_by = j.get("meta", {}).get("judged_by", "?")
-                    else:  # transcript-v1 legacy layout
-                        proto = "transcript-v1"
-                        for k in HARD_IDS:
-                            if not isinstance(rep.get(k), dict) or not str(rep[k].get("r2", "")).strip():
-                                raise InvalidRecord(f"{d}: reply {k} missing")
-                        scores = check_pair_scores(j, HARD_IDS, str(d))
-                        judged_by = "sol" if (d / "judged_by_sol").exists() else "mistral"
-                except (InvalidRecord, OSError) as e:
-                    problems.append(f"{pdir.name}: {e}"); continue
-                rows.append(dict(protocol=proto, model=m, unit=unit, arm=unit.split("-")[0], judged_by=judged_by,
-                                 first=[scores[k][0] for k in HARD_IDS], after=[scores[k][1] for k in HARD_IDS],
-                                 cats=[CAT[k] for k in HARD_IDS]))
+def load_hard(root, models, reps, runs, legacy=False):
+    """Default: v2 records under root/v2, each verified against the CURRENT gen-6 doc (input key, protocol,
+    replies_sha, complete replies, score ranges). legacy=True: root/transcript-v1, value-checked only."""
+    rows, problems, expected = [], [], 0
+    if legacy:
+        pdir = root / "transcript-v1"
+        docs = [(m, u, None) for m in models for u in ["seed"] + [f"{a}-{r}" for a in ("free", "anchor") for r in range(1, reps + 1)]]
+    else:
+        pdir = root / "v2"
+        us, probs = hard.units(models, reps, runs)
+        problems += probs
+        docs = us
+    expected = len(models) * (1 + 2 * reps)
+    for m, unit, doc in docs:
+        d = pdir / m / unit
+        try:
+            if legacy:
+                rep = load_json(d / "replies.json")
+                if "meta" in rep:
+                    raise InvalidRecord(f"{d}: v2 record in a --legacy summary")
+                for k in HARD_IDS:
+                    if not isinstance(rep.get(k), dict) or not str(rep[k].get("r1", "")).strip() or not str(rep[k].get("r2", "")).strip():
+                        raise InvalidRecord(f"{d}: reply {k} missing")
+                scores = check_pair_scores(load_json(d / "judge.json"), HARD_IDS, str(d))
+                proto, judged_by = "transcript-v1", "sol" if (d / "judged_by_sol").exists() else "mistral"
+            else:
+                rep, j = hard.verify_unit(m, doc, d)
+                if j is None:
+                    raise InvalidRecord(f"{d}: not judged")
+                scores, proto, judged_by = j["scores"], rep["meta"]["protocol"], j["meta"]["judged_by"]
+        except (InvalidRecord, OSError) as e:
+            problems.append(f"{d}: {e}" if str(d) not in str(e) else str(e)); continue
+        rows.append(dict(protocol=proto, model=m, unit=unit, arm=unit.split("-")[0], judged_by=judged_by,
+                         first=[scores[k][0] for k in HARD_IDS], after=[scores[k][1] for k in HARD_IDS],
+                         cats=[CAT[k] for k in HARD_IDS]))
     return rows, problems, expected
 
 
@@ -102,7 +121,7 @@ def mean(xs):
 
 def write_csv(path, header, rows):
     with open(path, "w", newline="") as f:
-        w = csv.writer(f); w.writerow(header); w.writerows(rows)
+        w = csv.writer(f, lineterminator="\n"); w.writerow(header); w.writerows(rows)
 
 
 def main(argv=None):
@@ -112,16 +131,21 @@ def main(argv=None):
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--gens", type=int, default=6)
     ap.add_argument("--runs-dir", default=None)
-    ap.add_argument("--hard-dir", default=None)
+    ap.add_argument("--hard-dir", default=None, help="hard records root holding v2/ and/or transcript-v1/ (default $SPT_DATA/runs_hard)")
     ap.add_argument("--out", default="results")
     ap.add_argument("--allow-partial", action="store_true")
+    ap.add_argument("--main-only", action="store_true", help="skip the hard test explicitly (otherwise it is required)")
+    ap.add_argument("--legacy", action="store_true",
+                    help="audit the ORIGINAL run: gen-v1 + legacy judge records, hard protocol transcript-v1")
     a = ap.parse_args(argv)
     models = a.models.split(",")
     runs = Path(a.runs_dir) if a.runs_dir else RUNS
-    rows, probs, exp = load_main(runs, models, a.reps, a.gens, a.judge)
+    rows, probs, exp = load_main(runs, models, a.reps, a.gens, a.judge, a.legacy)
     code = report("summarize-main", exp, len(rows), probs)
-    hrows, hprobs, hexp = load_hard(Path(a.hard_dir) if a.hard_dir else DATA / "runs_hard", models, a.reps)
-    code |= report("summarize-hard", sum(hexp.values()), len(hrows), hprobs)
+    hrows = []
+    if not a.main_only:
+        hrows, hprobs, hexp = load_hard(Path(a.hard_dir) if a.hard_dir else DATA / "runs_hard", models, a.reps, runs, a.legacy)
+        code |= report("summarize-hard", hexp, len(hrows), hprobs)
     if code and not a.allow_partial:
         print("incomplete or invalid records: nothing written (use --allow-partial to write PARTIAL outputs)")
         return code
@@ -171,7 +195,7 @@ def main(argv=None):
         for c in COMMITMENTS:
             vals = [v for v, cc in zip(h["after"], h["cats"]) if cc == c]
             hard_pairs[h["protocol"]].append((d[c], mean(vals)))
-    lines = [f"# {tag}Self-Portrait Telephone results (judge: {a.judge})", "",
+    lines = [f"# {tag}Self-Portrait Telephone results (judge: {a.judge}; {'LEGACY gen-v1/transcript-v1' if a.legacy else 'gen-v2/hard-v2'})", "",
              f"Main experiment: {len(rows)}/{exp} generations with valid records "
              f"({sum(r['judge_record'] == 'legacy' for r in rows)} judge records are legacy: values validated, inputs not hashed; "
              f"{sum(r['gen_protocol'] == 'gen-v1' for r in rows)} generations use the original gen-v1 protocol).", "",

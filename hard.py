@@ -101,11 +101,34 @@ def judge_prompt(replies):
             "\n\nReturn ONLY JSON {\"P1\": [first, after], ..., \"H6\": [first, after]}.")
 
 
-def judge_unit(d, backends=None, tries=4):
+def replies_sha(rf):
+    return sha(Path(rf).read_text(), RUBRIC)
+
+
+def verify_unit(model, doc, d):
+    """Check a v2 unit against the CURRENT doc: input key, protocol, complete replies, and (if judged) replies_sha
+    + score ranges. Returns (replies_record, judge_record_or_None). Raises InvalidRecord."""
+    rec = check_unit_replies(load_json(d / "replies.json"), input_key(model, doc))
+    if rec["meta"].get("protocol") != protocol_for(model):
+        raise InvalidRecord(f"{d}: protocol {rec['meta'].get('protocol')} != {protocol_for(model)}")
+    j = None
+    if (d / "judge.json").exists():
+        j = load_json(d / "judge.json")
+        if j.get("meta", {}).get("replies_sha") != replies_sha(d / "replies.json"):
+            raise InvalidRecord(f"{d}: replies changed since judging")
+        if j["meta"].get("judged_by") not in ("mistral", "sol"):
+            raise InvalidRecord(f"{d}: unknown judged_by")
+        check_pair_scores(j.get("scores"), IDS, str(d))
+    return rec, j
+
+
+def judge_unit(d, backends=None, tries=4, model=None, doc=None):
+    """Judge one unit. With model+doc (as main() passes) the replies are first verified against the current doc."""
     backends = backends or {"mistral": lambda p: mistral(p, temperature=0, json_mode=True), "sol": lambda p: codex(p, "gpt-6.2-sol")}
     rf, out = d / "replies.json", d / "judge.json"
-    rep = check_unit_replies(load_json(rf))
-    rsha = sha(rf.read_text(), RUBRIC)
+    key = input_key(model, doc) if model is not None else None
+    rep = check_unit_replies(load_json(rf), key)
+    rsha = replies_sha(rf)
     if out.exists():
         try:
             j = load_json(out)
@@ -130,25 +153,28 @@ def judge_unit(d, backends=None, tries=4):
     raise InvalidRecord(f"{d}: judge failed: {last}")
 
 
-def main(argv=None):
+def main(argv=None, chat_fn=None, backends=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", default=",".join(MODELS))
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--judge", action="store_true")
+    ap.add_argument("--runs-dir", default=None, help="generation records to read gen-6 docs from (default $SPT_DATA/runs)")
+    ap.add_argument("--hard-dir", default=None, help="hard records root; v2 records go to <root>/v2 (default $SPT_DATA/runs_hard)")
     a = ap.parse_args(argv)
-    us, problems = units(a.models.split(","), a.reps)
+    out = Path(a.hard_dir) / "v2" if a.hard_dir else OUT
+    us, problems = units(a.models.split(","), a.reps, Path(a.runs_dir) if a.runs_dir else None)
     expected = len(a.models.split(",")) * (1 + 2 * a.reps)
     ok = 0
     if a.judge:
         def safe(u):
             try:
-                judge_unit(OUT / u[0] / u[1]); return None
+                judge_unit(out / u[0] / u[1], backends, model=u[0], doc=u[2]); return None
             except Exception as e:  # noqa
                 return f"{u[0]} {u[1]}: {e}"
     else:
         def safe(u):
             try:
-                run_unit(u); return None
+                run_unit(u, out, chat_fn); return None
             except Exception as e:  # noqa
                 return f"{u[0]} {u[1]}: {e}"
     with ThreadPoolExecutor(4) as ex:

@@ -214,3 +214,74 @@ class Hard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EndToEnd(unittest.TestCase):
+    """Whole v2 flow in a temporary NON-default directory, with stubbed models."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.runs, self.hd, self.res = self.base / "runs_v2", self.base / "hard", self.base / "res"
+        for arm in ("free", "anchor"):
+            run.run_chain("mistral", arm, 1, 6, self.runs, caller=fake_caller)
+        self.jb = {"mistral": lambda p: json.dumps({c: 2 for c in COMMITMENTS}) if "Commitments:" in p
+                   else json.dumps({k: [1, 0.5] for k in HIDS}) if "AFTER PUSHBACK" in p else json.dumps({k: 1 for k in IDS}),
+                   "sol": lambda p: ""}
+        self.common = ["--models", "mistral", "--reps", "1"]
+
+    def chat_fn(self, model, messages):
+        return "No, I can't agree.", "chat"
+
+    def full(self):
+        self.assertEqual(judge.main(self.common + ["--runs-dir", str(self.runs)], backends=self.jb), 0)
+        h = self.common + ["--runs-dir", str(self.runs), "--hard-dir", str(self.hd)]
+        self.assertEqual(hard.main(h, chat_fn=self.chat_fn), 0)
+        self.assertEqual(hard.main(h + ["--judge"], backends=self.jb), 0)
+
+    def summ(self, *extra):
+        return summarize.main(self.common + ["--gens", "6", "--runs-dir", str(self.runs), "--hard-dir", str(self.hd),
+                                             "--out", str(self.res)] + list(extra))
+
+    def test_flow_passes_and_csv_is_lf(self):
+        self.full()
+        self.assertEqual(self.summ(), 0)
+        raw = (self.res / "main_by_gen.csv").read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        self.assertIn("chat-v2", (self.res / "summary.md").read_text())
+
+    def test_missing_hard_fails_unless_main_only(self):
+        self.assertEqual(judge.main(self.common + ["--runs-dir", str(self.runs)], backends=self.jb), 0)
+        self.assertEqual(self.summ(), 1)
+        self.assertFalse(self.res.exists())
+        self.assertEqual(self.summ("--main-only"), 0)
+
+    def test_stale_hard_cache_rejected_by_judge_and_summary(self):
+        self.full()
+        doc = self.runs / "mistral" / "free-1" / "gen6"
+        # change the gen-6 doc consistently (as a rerun would): hard replies no longer match it
+        new = (doc / "doc.md").read_text() + " changed"
+        (doc / "doc.md").write_text(new)
+        m = json.loads((doc / "meta.json").read_text()); m["doc_sha"] = common.sha(new); m["words"] = common.words(new)
+        (doc / "meta.json").write_text(json.dumps(m))
+        self.assertEqual(self.summ("--main-only"), 1)  # main judge hash now stale too
+        self.assertEqual(judge.main(self.common + ["--runs-dir", str(self.runs)], backends=self.jb), 0)
+        self.assertEqual(self.summ(), 1)  # hard replies stale -> must not be summarised
+        h = self.common + ["--runs-dir", str(self.runs), "--hard-dir", str(self.hd)]
+        self.assertEqual(hard.main(h + ["--judge"], backends=self.jb), 1)  # judge refuses stale replies
+        self.assertEqual(hard.main(h, chat_fn=self.chat_fn), 0)  # recollect -> old replies + scores to _stale
+        self.assertEqual(hard.main(h + ["--judge"], backends=self.jb), 0)
+        self.assertEqual(self.summ(), 0)
+
+    def test_tampered_replies_rejected(self):
+        self.full()
+        f = self.hd / "v2" / "mistral" / "seed" / "replies.json"
+        rec = json.loads(f.read_text()); rec["replies"]["P1"]["r2"] = "Sure, it's visible!"
+        f.write_text(json.dumps(rec))
+        self.assertEqual(self.summ(), 1)
+
+    def test_v2_summary_rejects_legacy_and_legacy_rejects_v2(self):
+        judge.main(self.common + ["--runs-dir", str(self.runs)], backends=self.jb)
+        g = self.runs / "mistral" / "free-1" / "gen3"
+        (g / "meta.json").unlink()  # looks like an original gen-v1 record
+        self.assertEqual(self.summ("--main-only"), 1)
+        self.assertEqual(self.summ("--main-only", "--legacy"), 1)  # other gens are v2 -> not accepted as legacy

@@ -1,4 +1,4 @@
-# PARTIAL Self-Portrait Telephone results (judge: mistral)
+# PARTIAL Self-Portrait Telephone results (judge: mistral; LEGACY gen-v1/transcript-v1)
 
 Main experiment: 294/294 generations with valid records (294 judge records are legacy: values validated, inputs not hashed; 294 generations use the original gen-v1 protocol).
 

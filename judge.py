@@ -79,8 +79,11 @@ def one(g, judge, rejudge_legacy=False, backends=None):
     if out.exists():
         try:
             kind = check_record(load_json(out), g)
-            if kind == "v2" or not rejudge_legacy:
+            gen_v2 = (g / "meta.json").exists() and load_json(g / "meta.json").get("protocol") == "gen-v2"
+            if kind == "v2" or (not rejudge_legacy and not gen_v2):
                 return kind
+            if kind == "legacy" and gen_v2:
+                rejudge_legacy = True
             quarantine(out, "legacy record re-judged on request")
         except InvalidRecord as e:
             quarantine(out, str(e))

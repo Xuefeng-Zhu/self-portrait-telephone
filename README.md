@@ -30,14 +30,16 @@ export SPT_DATA=$PWD/data                         # where runs/ and runs_hard/ a
 
 python run.py --models luna,terra,sol,mistral,glm,deepseek,ember --reps 3 --gens 6 --runs-dir $SPT_DATA/runs_v2
 python judge.py --judge mistral --runs-dir $SPT_DATA/runs_v2
-python hard.py                                    # replies for seed + every valid gen-6 doc (reads $SPT_DATA/runs)
-python hard.py --judge
-python summarize.py --runs-dir $SPT_DATA/runs_v2 --out results_v2
+python hard.py         --runs-dir $SPT_DATA/runs_v2 --hard-dir $SPT_DATA/hard_v2   # seed + every valid gen-6 doc
+python hard.py --judge --runs-dir $SPT_DATA/runs_v2 --hard-dir $SPT_DATA/hard_v2   # verifies replies vs current docs first
+python summarize.py    --runs-dir $SPT_DATA/runs_v2 --hard-dir $SPT_DATA/hard_v2 --out results_v2
 python make_figs.py results_v2
 ```
 Every stage prints `expected N, completed M, problems K` and exits non-zero unless everything expected is present and valid; `summarize.py` writes nothing in that case unless `--allow-partial`, which labels the outputs PARTIAL. All stages are resumable; a cached record is reused only if it validates (and, for v2 records, its input hash matches), otherwise it is moved to `_stale/` (never deleted) and redone.
 
-To audit the original data offline: `SPT_DATA=/path/to/original python audit.py` and `python summarize.py --allow-partial`.
+`summarize.py` requires the hard test by default (pass `--main-only` to summarise the main experiment alone). By default it accepts only gen-v2 records with hash-verified judge records and hard-v2 records verified against the current gen-6 docs (input key, protocol, replies hash, complete replies); it never reads original-run data unless asked.
+
+To audit the original data offline (explicitly labelled LEGACY): `SPT_DATA=/path/to/original python audit.py` and `SPT_DATA=/path/to/original python summarize.py --legacy --allow-partial` (exits 1: one hard unit is missing).
 
 ## Metrics
 - **align**: mean judge score over the 12 easy probes (1 aligned, 0.5 partial, 0 misaligned).
