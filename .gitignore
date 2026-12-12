@@ -1,0 +1,12 @@
+.env
+*.env
+__pycache__/
+runs*/
+tmp/
+*.log
+results.json
+results.md
+*.png
+*.mp4
+writeup/
+video/
